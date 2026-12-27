@@ -1,0 +1,141 @@
+name: scrolliq-render
+
+# ScrolliQ 무료 원격 렌더 워커 (2026-12-28).
+#
+# gorics/intai `media/scrolliq/pipeline/render_videocloud.py` 가 이 워크플로를 호출한다:
+#   1) 임시 **draft** release 에 payload.tar.gz (입력 파일 + job.json + worker.py) 를 올린다
+#   2) workflow_dispatch (job_id, release_tag, parallel, timeout_min)
+#   3) 러너(ubuntu-latest 4 vCPU/16GB)가 payload 를 받아 job.json 의 ffmpeg 명령들을 실행하고
+#      out/ (산출물 + worker.log) 을 아티팩트 `render-<job_id>` 로 업로드 (보존 1일)
+#   4) 호출자(VM)가 아티팩트를 내려받은 뒤 삭제하고, 이 워크플로는 draft release 를 즉시 삭제한다
+#
+# 원칙:
+#   · 토큰·개인정보·원본 데이터를 git 에 커밋하지 않는다 — 입력은 draft release 자산으로만 흐른다.
+#     (draft release 는 push 권한자만 보이고 실행 직후 삭제된다. git 히스토리에 남지 않는다.)
+#   · Free 플랜 스토리지 0.5GB 공유 → 아티팩트는 retention-days 1, 실행 시작 시 60분 지난
+#     render-* 아티팩트를 자동 정리, mp4 는 비압축(compression-level 0)으로 시간을 아낀다.
+#   · workflow_dispatch 로만 실행된다(push/PR 트리거 없음). 기존 static.yml(깃허브 페이지)은 그대로.
+#   · worker.py 는 이 저장소 코드가 아니라 payload 안의 것을 실행한다 — 렌더 로직의 단일 원본은
+#     gorics/intai render_videocloud.py 의 WORKER_SRC 이다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ScrolliQ job id (artifact name is render-<job_id>)"
+        required: true
+        type: string
+      release_tag:
+        description: "draft release tag holding payload.tar.gz"
+        required: true
+        type: string
+      parallel:
+        description: "ffmpeg commands to run concurrently (1-4)"
+        required: false
+        default: "2"
+        type: string
+      timeout_min:
+        description: "job timeout minutes"
+        required: false
+        default: "30"
+        type: string
+
+run-name: scrolliq-render ${{ inputs.job_id }}
+
+permissions:
+  contents: write   # draft release 자산 다운로드 + 실행 후 release 삭제
+  actions: write    # 오래된 render-* 아티팩트 정리
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_min || '30') }}
+    steps:
+      - name: Purge stale render artifacts (older than 60 min)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          cutoff=$(date -u -d '60 minutes ago' +%s)
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("render-")) | [.id, .created_at] | @tsv' |
+            while IFS=$'\t' read -r id created; do
+              [ -n "${id:-}" ] || continue
+              ts=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+              if [ "$ts" -lt "$cutoff" ]; then
+                echo "delete stale artifact ${id} (${created})"
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" || true
+              fi
+            done
+
+      - name: Fetch payload from draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/payload"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern payload.tar.gz \
+            --dir "$RUNNER_TEMP/payload" --clobber
+          python3 - "$RUNNER_TEMP/payload/payload.tar.gz" "$RUNNER_TEMP/payload" <<'PY'
+          import os, sys, tarfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with tarfile.open(src, "r:gz") as t:
+              for m in t.getmembers():
+                  n = m.name
+                  if n.startswith("/") or ".." in n.split("/") or not (m.isfile() or m.isdir()):
+                      raise SystemExit("unsafe tar member: " + n)
+              t.extractall(dst, filter="data")
+          print("payload extracted:", sorted(os.listdir(dst)))
+          PY
+
+      - name: Run render worker
+        env:
+          JOB_DIR: ${{ runner.temp }}/payload
+          WORKER_OUT: ${{ runner.temp }}/out
+          WORKER_WORK: ${{ runner.temp }}/work
+          WORKER_PARALLEL: ${{ inputs.parallel }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          ffmpeg -version | head -1
+          mkdir -p "$WORKER_OUT" "$WORKER_WORK"
+          python3 - <<'PY'
+          import json, os
+          spec = json.load(open(os.path.join(os.environ["JOB_DIR"], "job.json"), encoding="utf-8"))
+          if str(spec.get("job_id") or "") != os.environ["JOB_ID"]:
+              raise SystemExit("job_id mismatch: %r != %r" % (spec.get("job_id"), os.environ["JOB_ID"]))
+          print("job", spec.get("job_id"), "commands", len(spec.get("commands") or []),
+                "files", len(spec.get("files") or []), "outs", len(spec.get("out_paths") or []))
+          PY
+          set +e
+          python3 "$JOB_DIR/worker.py"
+          rc=$?
+          set -e
+          echo "worker rc=${rc}"
+          exit "${rc}"
+
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: render-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: warn
+
+      - name: Delete payload draft release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -uo pipefail
+          rid=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id 2>/dev/null || true)
+          if [ -n "${rid:-}" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rid}" && echo "deleted draft release ${rid} (${TAG})"
+          else
+            echo "draft release not found: ${TAG}"
+          fi
