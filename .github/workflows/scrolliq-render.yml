@@ -133,9 +133,10 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           set -uo pipefail
-          rid=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id 2>/dev/null || true)
-          if [ -n "${rid:-}" ]; then
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rid}" && echo "deleted draft release ${rid} (${TAG})"
-          else
-            echo "draft release not found: ${TAG}"
-          fi
+          # draft release 는 /releases/tags/{tag} 로는 404 다(공개된 release 만 조회됨) → 목록에서 찾는다.
+          rid=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                 --jq ".[] | select(.tag_name == \"${TAG}\") | .id" 2>/dev/null | head -1 || true)
+          case "${rid:-}" in
+            ''|*[!0-9]*) echo "draft release not found: ${TAG}"; exit 0 ;;
+          esac
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rid}" && echo "deleted draft release ${rid} (${TAG})"
